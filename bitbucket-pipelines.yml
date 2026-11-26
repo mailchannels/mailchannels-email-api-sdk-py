@@ -95,6 +95,16 @@ pipelines:
           - step: *py312
           - step: *py313
 
+    release-tag:
+      # Tag the version in src/mailchannels/version.py and push the tag. Run
+      # it on main once the version bump has merged. The tag is what starts a
+      # release on the GitHub mirror. See docs/DEVELOPMENT.md.
+      - step:
+          name: Tag release
+          max-time: 5
+          script:
+            - uv run --no-project python scripts/release_tag.py
+
     online-tests:
       # Run live MailChannels API tests. Requires MAILCHANNELS_API_KEY,
       # MAILCHANNELS_API_URL, MAILCHANNELS_ONLINE_FROM, MAILCHANNELS_ONLINE_TO
