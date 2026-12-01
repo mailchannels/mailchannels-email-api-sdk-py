@@ -32,7 +32,8 @@ and can also be triggered ad-hoc as the `multi-python` custom pipeline. A
 separate `online-tests` custom pipeline runs the live API tests on demand and
 expects `MAILCHANNELS_API_KEY` (and optionally `MAILCHANNELS_API_URL`,
 `MAILCHANNELS_ONLINE_FROM`, `MAILCHANNELS_ONLINE_TO`) configured as repository
-or deployment variables in Bitbucket.
+or deployment variables in Bitbucket. The `release-tag` custom pipeline tags
+and pushes a release; see [Release procedure](#release-procedure).
 
 The unit test suite includes direct transport-wrapper tests, explicit API
 error mapping tests, strict response model validation, negative email payload
@@ -67,7 +68,10 @@ does not support Bitbucket, so uploads run from the GitHub mirror
 The `.github/` directory exists only on the mirror; change it with a pull request on GitHub.
 Everything else on the mirror is a copy of this repository.
 
-Merging to `main` never uploads anything. A release starts when you push a `vX.Y.Z` tag.
+Merging to `main` never uploads anything. A release starts when a `vX.Y.Z` tag is pushed to
+Bitbucket, normally by running the `release-tag` custom pipeline. A maintainer merges the version
+bump, runs that pipeline, starts the mirror sync (or waits for the daily one), and approves the
+PyPI upload after checking the TestPyPI one.
 
 ### One-time setup
 
@@ -89,8 +93,10 @@ Merging to `main` never uploads anything. A release starts when you push a `vX.Y
 Bitbucket                    GitHub mirror                           Maintainer
 ---------                    -------------                           ----------
 1. merge version bump
-   to main, push tag  ---->  2. sync.yml (daily or manual)
-   vX.Y.Z                       copies main and tags
+   to main, then run
+   release-tag to
+   push tag vX.Y.Z    ---->  2. sync.yml (daily or manual)
+                                copies main and tags
                                   | succeeded
                                   v
                              3. release.yml
@@ -100,13 +106,48 @@ Bitbucket                    GitHub mirror                           Maintainer
                                   upload the same files to PyPI
 ```
 
+Pushing the tag also runs the Bitbucket `tags` pipeline, which only repeats the checks.
+
+The `plan` step of `release.yml` decides whether there is anything to publish. It takes the highest
+`vX.Y.Z` tag on the mirror, not the most recently pushed one, and:
+
+- fails if the tagged commit is not on Bitbucket `main`;
+- does nothing if that version is already on PyPI;
+- fails if an earlier run uploaded the version to TestPyPI or only part of it to PyPI, because a
+  version gets one release attempt;
+- otherwise fails if `__version__` at the tag does not match the tag. This is only checked when
+  there is something to publish.
+
+`release.yml` can also be started by hand from the **Actions** tab. It only sees tags that are
+already on the mirror, so a new tag still needs a sync first.
+
 ### Release procedure
 
 1. Update `__version__` in `src/mailchannels/version.py`, commit the bump, and
    merge the commit into `main` through your normal workflow. `pyproject.toml`
    declares a dynamic version read from this file via Hatch; do not add a static
    project version. Select an unused version and verify the built metadata.
-2. Wait for the `branches.main` pipeline to complete, then tag the release commit and push the tag:
+   The same commit also needs:
+   - a `## [X.Y.Z] - YYYY-MM-DD` section in `CHANGELOG.md`;
+   - the pinned version in `tests/test_response_config.py`;
+   - regenerated `docs/API_REFERENCE.md` and `docs/API_COVERAGE.md`, which record the SDK version
+     (`uv run python scripts/generate_api_reference.py` and
+     `uv run python scripts/generate_api_coverage.py`). The coverage script downloads the public
+     OpenAPI document and also records its version and hash, so its output changes when that
+     document has. Pass `--spec-path` to use a local copy.
+2. Wait for the `branches.main` pipeline to complete, then tag the release commit and push the tag.
+   In Bitbucket, go to **Pipelines → Run pipeline**, choose the `main` branch and the
+   `custom: release-tag` pipeline. It runs `scripts/release_tag.py`, which tags the commit as
+   `v<__version__>` and pushes the tag. It logs the reason and the pipeline fails if:
+   - `__version__` is not `X.Y.Z`;
+   - the commit is not the head of the `main` branch;
+   - the version is not higher than every release tag already on Bitbucket, which includes the
+     case where the tag already exists;
+   - the tag cannot be pushed, or the step runs longer than five minutes.
+
+   The script is written for the pipeline's fresh clone. Do not run it from a working checkout.
+
+   To push a signed tag from your machine instead:
 
    ```bash
    release_version=$(python -c 'import runpy; print(runpy.run_path("src/mailchannels/version.py")["__version__"])')
@@ -161,6 +202,28 @@ the same successful build stored in the artifact. Avoid "Re-run all jobs" as it 
 
 If a code change is needed, make it through a new PR and release a new version. A version already
 uploaded to either index is immutable and cannot be reused.
+
+#### Removing a tag that should not be released
+
+If a tag was pushed by mistake (wrong commit, or its checks fail on the mirror), the release
+workflow keeps selecting it for as long as it is the highest tag.
+
+Deleting the tag does not stop a release run that has already started, because the run has already
+built its files from the tag. First, in the GitHub mirror, go to **Actions** and cancel any
+`Publish release to PyPI` run that is in progress or waiting for approval. Then delete the tag in
+both places:
+
+```bash
+git push origin --delete refs/tags/vX.Y.Z   # Bitbucket
+git tag -d vX.Y.Z                           # your checkout
+```
+
+Then delete the same tag on the GitHub mirror. The sync never deletes mirror tags, so a tag removed
+only on Bitbucket is still released from the mirror. If the tag is re-created on Bitbucket while
+the old one is still on the mirror, the sync fails and stops copying `main` as well.
+
+This only works before the version reaches TestPyPI. Once any file for the version is uploaded,
+release the next patch version instead.
 
 ### Publishing from a local machine (fallback)
 
